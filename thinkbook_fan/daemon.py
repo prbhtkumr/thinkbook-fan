@@ -16,6 +16,12 @@ from .hardware import Hardware
 LOGGER = logging.getLogger("thinkbook_fan.daemon")
 
 
+def _clock() -> float:
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
 class FanDaemon:
     def __init__(
         self,
@@ -36,11 +42,18 @@ class FanDaemon:
         self.stopping = threading.Event()
 
         self.current: int | None = None
+        self.manual_active = False
         self.last_ac: bool | None = None
-        self.last_write = 0.0
+        self.last_write: float | None = None
+        self.last_watchdog: float | None = None
+        self.last_poll: float | None = None
         self.last_temp: float | None = None
         self.temp_history: list[float] = []
         self.last_input: str | None = None
+        self.no_temp_warned = False
+        self.write_failing = False
+        self.watchdog_failing = False
+        self.restore_failing = False
 
     # ------------------------------------------------------------------ loop
     def run(self) -> int:
@@ -68,6 +81,16 @@ class FanDaemon:
         control = self.control
         daemon_config = self.config.daemon
 
+        now = _clock()
+        resume_gap = max(daemon_config.refresh_seconds, daemon_config.poll_seconds * 2)
+        if daemon_config.watchdog_seconds > 0:
+            resume_gap = min(resume_gap, float(daemon_config.watchdog_seconds))
+        if self.last_poll is not None and now - self.last_poll >= resume_gap:
+            self.temp_history = []
+            self.last_write = None
+            self.last_watchdog = None
+        self.last_poll = now
+
         input_mode = control.read_input()
         if input_mode != self.last_input:
             self.temp_history = []
@@ -75,8 +98,35 @@ class FanDaemon:
 
         temp = self.hardware.select_temp(input_mode, self.hardware.read_temperatures())
         if temp is None:
-            self.logger.debug("no temperature reading, waiting")
+            self.temp_history = []
+            if not self.no_temp_warned:
+                self.logger.warning(
+                    "no temperature reading; the fan is left to firmware control. "
+                    "Check the coretemp driver and the [paths] sensor settings"
+                )
+                self.no_temp_warned = True
+            if self.manual_active:
+                if self.dry_run:
+                    self.current = None
+                    self.manual_active = False
+                    self.restore_failing = False
+                else:
+                    try:
+                        self.hardware.restore_auto()
+                        self.logger.info("restored fan level auto (no temperature reading)")
+                        self.current = None
+                        self.manual_active = False
+                        self.restore_failing = False
+                    except OSError as exc:
+                        if not self.restore_failing:
+                            self.logger.error("failed to restore fan auto: %s", exc)
+                            self.restore_failing = True
+                        else:
+                            self.logger.debug("failed to restore fan auto: %s", exc)
             return None
+        if self.no_temp_warned:
+            self.logger.info("temperature reading restored")
+            self.no_temp_warned = False
 
         self.last_temp = temp
         self.temp_history.append(temp)
@@ -122,10 +172,31 @@ class FanDaemon:
             hysteresis_c=daemon_config.hysteresis_c,
         )
 
+        now = _clock()
+        need_level_refresh = self.current is not None and (
+            self.last_write is None
+            or now - self.last_write >= daemon_config.refresh_seconds
+        )
+        need_watchdog_rearm = daemon_config.watchdog_seconds > 0 and (
+            self.last_watchdog is None
+            or now - self.last_watchdog >= daemon_config.refresh_seconds
+        )
+
         if target != self.current:
-            self._apply_level(target, pin_active)
-        elif self.current is not None and time.monotonic() - self.last_write >= daemon_config.refresh_seconds:
-            self._apply_level(self.current, pin_active, refresh=True)
+            self._apply_level(
+                target,
+                pin_active,
+                emergency=emergency,
+                rearm_watchdog=need_watchdog_rearm,
+            )
+        elif need_level_refresh or (self.current is not None and need_watchdog_rearm):
+            self._apply_level(
+                self.current,
+                pin_active,
+                emergency=emergency,
+                refresh=True,
+                rearm_watchdog=True,
+            )
 
         if emergency:
             mode = "emergency"
@@ -133,7 +204,7 @@ class FanDaemon:
             mode = "pin"
         else:
             mode = state_name
-        effective_pin = max(min_level, pin) if pin_active else None
+        effective_pin = max(min_level, pin) if pin is not None else None
         status = {
             "level": self.current,
             "mode": mode,
@@ -147,6 +218,7 @@ class FanDaemon:
             "pin": effective_pin,
             "commanded": target,
             "watchdog": daemon_config.watchdog_seconds,
+            "poll": daemon_config.poll_seconds,
             "updated": int(time.time()),
         }
         if self.dry_run:
@@ -157,28 +229,72 @@ class FanDaemon:
             self.logger.error("cannot write status: %s", exc)
         return status
 
-    def _apply_level(self, level: int, pin_active: bool, refresh: bool = False) -> None:
+    def _apply_level(
+        self,
+        level: int,
+        pin_active: bool,
+        emergency: bool = False,
+        refresh: bool = False,
+        rearm_watchdog: bool = False,
+    ) -> None:
+        tag = " (emergency)" if emergency else (" (pin)" if pin_active else "")
         if self.dry_run:
             self.logger.info(
                 "would set fan level %s%s%s",
                 level,
-                " (pin)" if pin_active else "",
+                tag,
                 " (refresh)" if refresh else "",
             )
+            now = _clock()
             self.current = level
-            self.last_write = time.monotonic()
+            self.manual_active = True
+            self.last_write = now
+            if rearm_watchdog:
+                self.last_watchdog = now
             return
         try:
             self.hardware.write_level(level)
         except OSError as exc:
-            self.logger.error("fan write failed: %s", exc)
+            if not self.write_failing:
+                self.logger.error(
+                    "fan write failed: %s. Check that thinkpad_acpi is loaded with "
+                    "fan_control=1 (cat /sys/module/thinkpad_acpi/parameters/fan_control)",
+                    exc,
+                )
+                self.write_failing = True
+            else:
+                self.logger.debug("fan write failed: %s", exc)
             return
+        if self.write_failing:
+            self.logger.info("fan writes restored")
+            self.write_failing = False
+        now = _clock()
         self.current = level
-        self.last_write = time.monotonic()
+        self.manual_active = True
+        self.last_write = now
+        if rearm_watchdog:
+            self._rearm_watchdog()
         if not refresh:
-            self.logger.info(
-                "fan level -> %s%s", level, " (pin)" if pin_active else ""
-            )
+            self.logger.info("fan level -> %s%s", level, tag)
+
+    def _rearm_watchdog(self) -> None:
+        """Set the watchdog again so an external cleanup cannot leave it off."""
+        seconds = self.config.daemon.watchdog_seconds
+        if seconds <= 0:
+            return
+        self.last_watchdog = _clock()
+        try:
+            self.hardware.set_watchdog(seconds)
+        except OSError as exc:
+            if not self.watchdog_failing:
+                self.logger.warning("cannot refresh EC watchdog: %s", exc)
+                self.watchdog_failing = True
+            else:
+                self.logger.debug("cannot refresh EC watchdog: %s", exc)
+            return
+        if self.watchdog_failing:
+            self.logger.info("EC watchdog refresh restored")
+            self.watchdog_failing = False
 
     # ------------------------------------------------------------- lifecycle
     def _prepare_fan(self) -> bool:
@@ -188,9 +304,11 @@ class FanDaemon:
             return True
         if self.dry_run:
             self.logger.info("would set EC watchdog to %s seconds", seconds)
+            self.last_watchdog = _clock()
             return True
         try:
             self.hardware.set_watchdog(seconds)
+            self.last_watchdog = _clock()
             self.logger.info("EC watchdog set to %s seconds", seconds)
         except OSError as exc:
             self.logger.warning("cannot set EC watchdog: %s", exc)
@@ -207,9 +325,28 @@ class FanDaemon:
         signal.signal(signal.SIGINT, stop)
 
     def _shutdown(self) -> None:
+        watchdog_seconds = self.config.daemon.watchdog_seconds
+        restored = self.dry_run
+        watchdog_disabled = self.dry_run or watchdog_seconds <= 0
+        if not self.dry_run:
+            try:
+                self.hardware.restore_auto()
+                self.logger.info("restored fan level auto")
+                restored = True
+                self.manual_active = False
+            except OSError as exc:
+                self.logger.error("failed to restore fan auto: %s", exc)
+            if restored and watchdog_seconds > 0:
+                try:
+                    self.hardware.set_watchdog(0)
+                    self.logger.info("EC watchdog disabled")
+                    watchdog_disabled = True
+                except OSError as exc:
+                    self.logger.warning("failed to disable EC watchdog: %s", exc)
+
         status = {
-            "level": None,
-            "mode": "off",
+            "level": None if restored else self.current,
+            "mode": "off" if restored else "error",
             "curve": None,
             "state": None,
             "input": None,
@@ -219,23 +356,11 @@ class FanDaemon:
             "pin": None,
             "min": self.control.read_min(),
             "commanded": None,
-            "watchdog": 0,
+            "watchdog": 0 if watchdog_disabled else watchdog_seconds,
+            "poll": self.config.daemon.poll_seconds,
             "updated": int(time.time()),
         }
         try:
             self.control.write_status(status)
         except OSError as exc:
             self.logger.error("cannot write shutdown status: %s", exc)
-        if self.dry_run:
-            return
-        if self.config.daemon.watchdog_seconds > 0:
-            try:
-                self.hardware.set_watchdog(0)
-                self.logger.info("EC watchdog disabled")
-            except OSError as exc:
-                self.logger.warning("failed to disable EC watchdog: %s", exc)
-        try:
-            self.hardware.restore_auto()
-            self.logger.info("restored fan level auto")
-        except OSError as exc:
-            self.logger.error("failed to restore fan auto: %s", exc)

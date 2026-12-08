@@ -25,10 +25,41 @@ def read_string(path: str | os.PathLike[str]) -> str:
         return ""
 
 
+PACKAGE_ZONE_TYPE = "x86_pkg_temp"
+TCPU_ZONE_TYPE = "TCPU"
+
+
 class Hardware:
     def __init__(self, config: Config):
         self.config = config
         self.paths = config.paths
+        self._zone_cache: dict[str, str | None] = {}
+
+    def find_zone(self, zone_type: str) -> str | None:
+        """Return the temp path of the first thermal zone with this type."""
+        cached = self._zone_cache.get(zone_type)
+        if cached is not None and read_string(os.path.join(os.path.dirname(cached), "type")) == zone_type:
+            return cached
+        found = None
+        try:
+            entries = sorted(os.listdir(self.paths.thermal_root))
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.startswith("thermal_zone"):
+                continue
+            base = os.path.join(self.paths.thermal_root, entry)
+            if read_string(os.path.join(base, "type")) == zone_type:
+                found = os.path.join(base, "temp")
+                break
+        if found is not None:
+            self._zone_cache[zone_type] = found
+        else:
+            self._zone_cache.pop(zone_type, None)
+        return found
+
+    def zone_path(self, configured: str, zone_type: str) -> str | None:
+        return configured or self.find_zone(zone_type)
 
     # ------------------------------------------------------------------ fan
     def fan_available(self) -> bool:
@@ -79,12 +110,14 @@ class Hardware:
                 else:
                     cores.append(value)
 
-        package_zone = read_int(self.paths.package_zone)
+        package_path = self.zone_path(self.paths.package_zone, PACKAGE_ZONE_TYPE)
+        package_zone = read_int(package_path) if package_path else None
         if package_zone is not None:
             value = package_zone / 1000.0
             package = value if package is None else max(package, value)
 
-        tcpu_zone = read_int(self.paths.tcpu_zone)
+        tcpu_path = self.zone_path(self.paths.tcpu_zone, TCPU_ZONE_TYPE)
+        tcpu_zone = read_int(tcpu_path) if tcpu_path else None
         if tcpu_zone is not None:
             tcpu = tcpu_zone / 1000.0
 
@@ -111,16 +144,23 @@ class Hardware:
         return max_all
 
     # ------------------------------------------------------------------ power
+    def _is_system_battery(self, base: str) -> bool:
+        if read_string(os.path.join(base, "type")) != "Battery":
+            return False
+        return read_string(os.path.join(base, "scope")) != "Device"
+
     def battery_capacity(self) -> int | None:
         try:
-            supplies = os.listdir(self.paths.power_supply)
+            supplies = sorted(os.listdir(self.paths.power_supply))
         except OSError:
             return None
         for entry in supplies:
             base = os.path.join(self.paths.power_supply, entry)
-            if read_string(os.path.join(base, "type")) != "Battery":
+            if not self._is_system_battery(base):
                 continue
-            return read_int(os.path.join(base, "capacity"))
+            capacity = read_int(os.path.join(base, "capacity"))
+            if capacity is not None:
+                return capacity
         return None
 
     def platform_profile(self) -> str:
@@ -137,15 +177,29 @@ class Hardware:
         return "default"
 
     def on_ac(self) -> bool:
-        if read_int(self.paths.ac_online) == 1:
-            return True
+        configured = read_int(self.paths.ac_online)
+        if configured is not None:
+            return configured == 1
         try:
-            supplies = os.listdir(self.paths.power_supply)
+            supplies = sorted(os.listdir(self.paths.power_supply))
         except OSError:
+            return False
+        saw_mains = False
+        for entry in supplies:
+            base = os.path.join(self.paths.power_supply, entry)
+            if read_string(os.path.join(base, "type")) != "Mains":
+                continue
+            online = read_int(os.path.join(base, "online"))
+            if online is None:
+                continue
+            saw_mains = True
+            if online == 1:
+                return True
+        if saw_mains:
             return False
         for entry in supplies:
             base = os.path.join(self.paths.power_supply, entry)
-            if read_string(os.path.join(base, "type")) != "Battery":
+            if not self._is_system_battery(base):
                 continue
             status = read_string(os.path.join(base, "status"))
             if status in ("Charging", "Full", "Not charging"):

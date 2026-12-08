@@ -3,13 +3,18 @@
 
 [paths]
 fan = "/proc/acpi/ibm/fan"
+# Note: systemd/thinkbook-fan.service uses ProtectSystem=strict and
+# RuntimeDirectory=thinkbook-fan; changing state_dir requires updating the unit.
 state_dir = "/run/thinkbook-fan"
 power_supply = "/sys/class/power_supply"
 ac_online = "/sys/class/power_supply/ACAD/online"
 platform_profile = "/sys/firmware/acpi/platform_profile"
 hwmon_root = "/sys/class/hwmon"
-package_zone = "/sys/class/thermal/thermal_zone7/temp"
-tcpu_zone = "/sys/class/thermal/thermal_zone8/temp"
+thermal_root = "/sys/class/thermal"
+# Leave empty to find the zone by type (x86_pkg_temp and TCPU) under
+# thermal_root. Zone numbers can change between boots, so prefer auto.
+package_zone = ""
+tcpu_zone = ""
 # Group allowed to write the control files and read the status file.
 # Set to "" when the users group does not exist.
 state_group = "users"
@@ -20,7 +25,10 @@ refresh_seconds = 30
 # EC watchdog in seconds. 0 disables it. Must be at least twice refresh_seconds.
 watchdog_seconds = 60
 hysteresis_c = 3
+# At or above emergency_c the fan runs at the maximum level, overriding any pin.
 emergency_c = 90
+# Kept for compatibility. Must be at least emergency_c. Because emergency_c
+# already overrides a pin, it has no separate effect.
 safety_c = 95
 low_battery_percent = 20
 temp_window = 3

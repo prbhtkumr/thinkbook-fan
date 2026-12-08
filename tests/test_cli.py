@@ -30,7 +30,128 @@ def test_cleanup_command_restores_fan(monkeypatch):
     monkeypatch.setattr(cli, "Hardware", FakeHardware)
     monkeypatch.setattr(cli, "load_config", lambda path: default_config())
     assert cli.main(["cleanup"]) == 0
-    assert calls == [("watchdog", 0), ("auto", None)]
+    assert calls == [("auto", None), ("watchdog", 0)]
+
+
+def test_cleanup_keeps_watchdog_when_restore_auto_fails(monkeypatch):
+    from thinkbook_fan import cli
+    from thinkbook_fan.config import default_config
+
+    calls = []
+
+    class PartialFailHardware:
+        def __init__(self, config):
+            pass
+
+        def fan_available(self):
+            return True
+
+        def set_watchdog(self, seconds):
+            calls.append(("watchdog", seconds))
+
+        def restore_auto(self):
+            calls.append(("auto", None))
+            raise OSError("cannot restore auto")
+
+    monkeypatch.setattr(cli, "Hardware", PartialFailHardware)
+    monkeypatch.setattr(cli, "load_config", lambda path: default_config())
+    assert cli.main(["cleanup"]) == 1
+    assert calls == [("auto", None)]
+
+
+def test_cleanup_warns_when_service_status_is_fresh(tmp_path, monkeypatch, capsys):
+    import time
+    from dataclasses import replace
+
+    from thinkbook_fan import cli
+    from thinkbook_fan.config import default_config
+    from thinkbook_fan.control import ControlFiles
+
+    config = default_config()
+    config = replace(config, paths=replace(config.paths, state_dir=str(tmp_path / "run")))
+    control = ControlFiles(config)
+    control.write_status({"level": 3, "mode": "ac", "updated": int(time.time())})
+
+    class FakeHardware:
+        def __init__(self, cfg):
+            pass
+
+        def fan_available(self):
+            return True
+
+        def set_watchdog(self, seconds):
+            pass
+
+        def restore_auto(self):
+            pass
+
+    monkeypatch.setattr(cli, "Hardware", FakeHardware)
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    assert cli.main(["cleanup"]) == 0
+    assert "service is running" in capsys.readouterr().err
+
+
+def test_status_warns_and_exits_one_when_stale(tmp_path, monkeypatch, capsys):
+    import time
+    from dataclasses import replace
+
+    from thinkbook_fan import cli
+    from thinkbook_fan.config import default_config
+    from thinkbook_fan.control import ControlFiles
+
+    config = default_config()
+    config = replace(config, paths=replace(config.paths, state_dir=str(tmp_path / "run")))
+    control = ControlFiles(config)
+    control.write_status({"level": 3, "mode": "ac", "updated": int(time.time()) - 30})
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    assert cli.main(["status"]) == 1
+    assert "older than 15 seconds" in capsys.readouterr().err
+
+
+def test_status_scales_freshness_to_poll_seconds_and_handles_bad_timestamp(tmp_path, monkeypatch, capsys):
+    import time
+    from dataclasses import replace
+
+    from thinkbook_fan import cli
+    from thinkbook_fan.config import default_config
+    from thinkbook_fan.control import ControlFiles
+
+    config = default_config()
+    config = replace(
+        config,
+        paths=replace(config.paths, state_dir=str(tmp_path / "run")),
+        daemon=replace(config.daemon, poll_seconds=10.0),
+    )
+    control = ControlFiles(config)
+    control.write_status({"level": 3, "mode": "ac", "updated": int(time.time()) - 20})
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    assert cli.main(["status"]) == 0
+
+    control.write_status({"level": 3, "mode": "ac", "updated": 10**309})
+    assert cli.main(["status"]) == 1
+    out = capsys.readouterr()
+    assert "updated: unknown" in out.out
+    assert "older than 30 seconds" in out.err
+
+    assert cli.main(["status", "--json"]) == 1
+    out = capsys.readouterr()
+    assert "older than 30 seconds" in out.err
+
+
+def test_status_honors_published_poll_when_cli_uses_default_config(tmp_path, monkeypatch):
+    import time
+    from dataclasses import replace
+
+    from thinkbook_fan import cli
+    from thinkbook_fan.config import default_config
+    from thinkbook_fan.control import ControlFiles
+
+    config = default_config()
+    config = replace(config, paths=replace(config.paths, state_dir=str(tmp_path / "run")))
+    control = ControlFiles(config)
+    control.write_status({"level": 3, "mode": "ac", "poll": 10, "updated": int(time.time()) - 20})
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    assert cli.main(["status"]) == 0
 
 
 def test_cleanup_command_reports_failure(monkeypatch):

@@ -5,18 +5,49 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sys
+import time
 from datetime import datetime
 from typing import Sequence
 
 from . import __version__
-from .config import INPUT_MODES, POWER_STATES, ConfigError, load_config
+from .config import INPUT_MODES, POWER_STATES, Config, ConfigError, load_config
 from .control import ControlFiles
 from .daemon import FanDaemon
 from .hardware import Hardware
 
 LOGGER = logging.getLogger("thinkbook_fan")
+STALE_SECONDS = 15
+
+
+def stale_seconds(config: Config | None = None, status: dict | None = None) -> float:
+    poll = config.daemon.poll_seconds if config is not None else 0.0
+    if isinstance(status, dict):
+        raw_poll = _parse_timestamp(status.get("poll"))
+        if raw_poll is not None and 0 < raw_poll <= 3600:
+            poll = max(poll, raw_poll)
+    return max(STALE_SECONDS, poll * 3)
+
+
+def _parse_timestamp(value: object) -> float | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        ts = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return ts if math.isfinite(ts) else None
+
+
+def status_is_fresh(status: dict | None, max_age: float = STALE_SECONDS) -> bool:
+    if not status:
+        return False
+    updated = _parse_timestamp(status.get("updated"))
+    if updated is None:
+        return False
+    return abs(time.time() - updated) <= max_age
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -112,16 +143,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 return 1
             failed = False
-            try:
-                hardware.set_watchdog(0)
-            except OSError as exc:
-                print(f"error: cannot disable fan watchdog: {exc}", file=sys.stderr)
-                failed = True
+            restored = False
             try:
                 hardware.restore_auto()
+                restored = True
             except OSError as exc:
                 print(f"error: cannot restore fan auto: {exc}", file=sys.stderr)
                 failed = True
+            if restored and config.daemon.watchdog_seconds > 0:
+                try:
+                    hardware.set_watchdog(0)
+                except OSError as exc:
+                    print(f"error: cannot disable fan watchdog: {exc}", file=sys.stderr)
+                    failed = True
+            status = control.read_status()
+            if status_is_fresh(status, stale_seconds(config, status)) and status.get("mode") != "off":
+                print(
+                    "warning: the service is running and resumes fan control and the "
+                    "watchdog at its next refresh; stop it with systemctl to keep "
+                    "firmware control",
+                    file=sys.stderr,
+                )
             return 1 if failed else 0
 
         if args.command == "status":
@@ -133,6 +175,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(status, indent=2))
             else:
                 print_status(status)
+            max_age = stale_seconds(config, status)
+            if not status_is_fresh(status, max_age):
+                age_label = int(max_age) if float(max_age).is_integer() else f"{max_age:g}"
+                print(
+                    f"warning: status is older than {age_label} seconds; "
+                    "is the service running?",
+                    file=sys.stderr,
+                )
+                return 1
             return 0
 
         if args.command == "pin":
@@ -172,12 +223,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def print_status(status: dict) -> None:
-    updated = status.get("updated")
-    when = (
-        datetime.fromtimestamp(updated).strftime("%Y-%m-%d %H:%M:%S")
-        if isinstance(updated, (int, float))
-        else "unknown"
-    )
+    updated = _parse_timestamp(status.get("updated"))
+    when = "unknown"
+    if updated is not None:
+        try:
+            when = datetime.fromtimestamp(updated).strftime("%Y-%m-%d %H:%M:%S")
+        except (OverflowError, OSError, ValueError):
+            when = "unknown"
     print(f"level:   {status.get('level')}")
     print(f"mode:    {status.get('mode')}")
     print(f"curve:   {status.get('curve')}")

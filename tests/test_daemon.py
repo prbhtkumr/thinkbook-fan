@@ -162,3 +162,209 @@ def test_shutdown_status_keeps_the_schema(tmp_path):
     assert status["min"] == 3
     assert status["commanded"] is None
     assert status["watchdog"] == 0
+
+
+def test_refresh_rearms_watchdog(tmp_path):
+    daemon, control, hardware = make_daemon(tmp_path)
+    daemon.iteration()
+    hardware.watchdog = 0
+    daemon.last_write = 0.0
+    daemon.iteration()
+    assert hardware.watchdog == 60
+
+
+def test_write_failure_is_logged_once(tmp_path, caplog):
+    daemon, control, hardware = make_daemon(tmp_path)
+
+    def fail(level):
+        raise OSError("Operation not permitted")
+
+    hardware.write_level = fail
+    with caplog.at_level("ERROR", logger="thinkbook_fan.daemon"):
+        for _ in range(3):
+            daemon.iteration()
+    assert sum("fan write failed" in r.message for r in caplog.records) == 1
+
+
+def test_missing_temperature_warns_once(tmp_path, caplog):
+    daemon, control, hardware = make_daemon(tmp_path)
+    hardware.select_temp = lambda mode, temps: None
+    with caplog.at_level("WARNING", logger="thinkbook_fan.daemon"):
+        for _ in range(3):
+            assert daemon.iteration() is None
+    assert sum("no temperature reading" in r.message for r in caplog.records) == 1
+
+
+def test_missing_temperature_restores_auto_after_manual_write(tmp_path):
+    daemon, _, hardware = make_daemon(tmp_path, min_level=0, watchdog=0)
+    daemon.iteration()
+    assert daemon.current == 0
+    hardware.select_temp = lambda mode, temps: None
+    assert daemon.iteration() is None
+    assert hardware.auto is True
+    assert daemon.current is None
+
+
+def test_failed_refresh_write_does_not_rearm_watchdog(tmp_path):
+    daemon, _, hardware = make_daemon(tmp_path)
+    daemon.iteration()
+    hardware.watchdog = None
+    daemon.last_write = 0.0
+    daemon.last_watchdog = 0.0
+
+    def fail(level):
+        raise OSError("Operation not permitted")
+
+    hardware.write_level = fail
+    daemon.iteration()
+    assert hardware.watchdog is None
+
+
+def test_stepping_level_rearms_watchdog_when_due(tmp_path):
+    daemon, control, hardware = make_daemon(tmp_path, min_level=0)
+    daemon.iteration()
+    hardware.watchdog = 0
+    daemon.last_watchdog = 0.0
+    control.set_pin(5)
+    daemon.iteration()
+    assert hardware.levels[-1] == 5
+    assert hardware.watchdog == 60
+
+
+def test_shutdown_keeps_watchdog_when_restore_auto_fails(tmp_path):
+    daemon, _, hardware = make_daemon(tmp_path)
+    hardware.watchdog = 60
+
+    def fail_auto():
+        raise OSError("cannot restore auto")
+
+    hardware.restore_auto = fail_auto
+    daemon._shutdown()
+    assert hardware.watchdog == 60
+
+
+def test_watchdog_rearms_on_steady_target_after_recent_step(tmp_path):
+    daemon, _, hardware = make_daemon(tmp_path, min_level=0)
+    daemon.iteration()
+    hardware.watchdog = 0
+    # Simulate a recent level write, but overdue watchdog refresh.
+    daemon.last_watchdog = 0.0
+    daemon.iteration()
+    assert hardware.watchdog == 60
+
+
+def test_sensor_loss_after_ac_transition_still_restores_auto(tmp_path):
+    daemon, _, hardware = make_daemon(tmp_path, min_level=0, watchdog=0)
+    daemon.iteration()
+    assert daemon.manual_active is True
+
+    # AC changes and the transition write fails, clearing daemon.current.
+    hardware.ac = False
+
+    def fail_once(level):
+        raise OSError("transient")
+
+    hardware.write_level = fail_once
+    daemon.iteration()
+    assert daemon.current is None
+    assert daemon.manual_active is True
+
+    # Sensors disappear: must still restore auto because manual write is active.
+    hardware.select_temp = lambda mode, temps: None
+    assert daemon.iteration() is None
+    assert hardware.auto is True
+    assert daemon.manual_active is False
+
+
+def test_emergency_above_safety_still_reports_present_pin(tmp_path):
+    daemon, _, hardware = make_daemon(tmp_path, temp=96.0, min_level=0, pin=2)
+    status = daemon.iteration()
+    assert status["mode"] == "emergency"
+    assert status["level"] == 7
+    assert status["pin"] == 2
+
+
+def test_persistent_watchdog_failure_does_not_hammer_level_writes(tmp_path):
+    daemon, _, hardware = make_daemon(tmp_path, min_level=0)
+
+    def fail_wd(seconds):
+        raise OSError("unsupported")
+
+    hardware.set_watchdog = fail_wd
+    daemon.iteration()
+    daemon.iteration()
+    daemon.iteration()
+    assert len(hardware.levels) == 1
+
+
+def test_early_boot_arms_watchdog_when_prepare_failed(tmp_path, monkeypatch):
+    from thinkbook_fan import daemon as daemon_mod
+
+    monkeypatch.setattr(daemon_mod, "_clock", lambda: 5.0)
+    daemon, _, hardware = make_daemon(tmp_path, min_level=0)
+    assert daemon.last_watchdog is None
+    daemon.iteration()
+    assert hardware.watchdog == 60
+
+
+def test_resume_jump_flushes_history_and_refreshes_fan(tmp_path, monkeypatch):
+    from thinkbook_fan import daemon as daemon_mod
+
+    now = [100.0]
+    monkeypatch.setattr(daemon_mod, "_clock", lambda: now[0])
+    daemon, _, hardware = make_daemon(tmp_path, temp=50.0, min_level=0)
+    daemon.iteration()
+    assert len(hardware.levels) == 1
+    assert daemon.temp_history == [50.0]
+
+    # Simulate 600s suspend/resume jump.
+    now[0] = 700.0
+    hardware.temp = 40.0
+    daemon.iteration()
+    assert daemon.temp_history == [40.0]
+    assert len(hardware.levels) == 2
+
+
+def test_resume_gap_capped_by_watchdog_flushes_history_for_emergency(tmp_path, monkeypatch):
+    from thinkbook_fan import daemon as daemon_mod
+
+    now = [100.0]
+    monkeypatch.setattr(daemon_mod, "_clock", lambda: now[0])
+    config = default_config()
+    config = replace(
+        config,
+        paths=replace(config.paths, state_dir=str(tmp_path / "run")),
+        daemon=replace(config.daemon, poll_seconds=28.0, refresh_seconds=30.0, watchdog_seconds=60),
+    )
+    control = ControlFiles(config)
+    control.ensure()
+    control.set_min(0)
+    hardware = FakeHardware(temp=40.0)
+    daemon = FanDaemon(config, control, hardware)
+    daemon.iteration()
+    now[0] = 128.0
+    daemon.iteration()
+    assert daemon.temp_history == [40.0, 40.0]
+
+    # 75s gap exceeds 60s watchdog; old samples must be flushed immediately.
+    now[0] = 203.0
+    hardware.temp = 98.0
+    status = daemon.iteration()
+    assert daemon.temp_history == [98.0]
+    assert status["mode"] == "emergency"
+    assert status["level"] == 7
+
+
+def test_shutdown_status_reflects_failed_restore_and_includes_poll(tmp_path):
+    daemon, control, hardware = make_daemon(tmp_path)
+    hardware.watchdog = 60
+
+    def fail_auto():
+        raise OSError("cannot restore auto")
+
+    hardware.restore_auto = fail_auto
+    daemon._shutdown()
+    status = control.read_status()
+    assert status["mode"] == "error"
+    assert status["watchdog"] == 60
+    assert status["poll"] == 2.0

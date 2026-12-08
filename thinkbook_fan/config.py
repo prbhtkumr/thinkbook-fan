@@ -35,8 +35,10 @@ class PathsConfig:
     ac_online: str = "/sys/class/power_supply/ACAD/online"
     platform_profile: str = "/sys/firmware/acpi/platform_profile"
     hwmon_root: str = "/sys/class/hwmon"
-    package_zone: str = "/sys/class/thermal/thermal_zone7/temp"
-    tcpu_zone: str = "/sys/class/thermal/thermal_zone8/temp"
+    thermal_root: str = "/sys/class/thermal"
+    # Empty means find the zone by type under thermal_root.
+    package_zone: str = ""
+    tcpu_zone: str = ""
     state_group: str = "users"
 
 
@@ -82,6 +84,7 @@ class Config:
                 "ac_online": self.paths.ac_online,
                 "platform_profile": self.paths.platform_profile,
                 "hwmon_root": self.paths.hwmon_root,
+                "thermal_root": self.paths.thermal_root,
                 "package_zone": self.paths.package_zone,
                 "tcpu_zone": self.paths.tcpu_zone,
                 "state_group": self.paths.state_group,
@@ -220,12 +223,6 @@ def _integer(value: Any, name: str) -> int:
     return value
 
 
-def _boolean(value: Any, name: str) -> bool:
-    if not isinstance(value, bool):
-        raise ConfigError(f"{name} must be true or false")
-    return value
-
-
 def _build_paths(value: Any) -> PathsConfig:
     table = _table(value, "paths")
     allowed = {field.name for field in fields(PathsConfig)}
@@ -235,7 +232,7 @@ def _build_paths(value: Any) -> PathsConfig:
         values[key] = _string(
             item,
             f"paths.{key}",
-            allow_empty=key == "state_group",
+            allow_empty=key in ("state_group", "package_zone", "tcpu_zone"),
         )
     return replace(PathsConfig(), **values)
 
@@ -258,8 +255,8 @@ def _build_daemon(value: Any) -> DaemonConfig:
         raise ConfigError("daemon.poll_seconds must be between 0 and 3600")
     if not 0 < refresh <= 3600:
         raise ConfigError("daemon.refresh_seconds must be between 0 and 3600")
-    if hysteresis < 0:
-        raise ConfigError("daemon.hysteresis_c cannot be negative")
+    if poll > refresh:
+        raise ConfigError("daemon.poll_seconds cannot be above daemon.refresh_seconds")
     if not 0 <= emergency <= 120 or not 0 <= safety <= 120:
         raise ConfigError("temperature limits must be between 0 and 120 C")
     if emergency > safety:
@@ -270,15 +267,15 @@ def _build_daemon(value: Any) -> DaemonConfig:
         raise ConfigError("daemon.temp_window must be between 1 and 1000")
     if not 0 <= hysteresis <= 50:
         raise ConfigError("daemon.hysteresis_c must be between 0 and 50")
-    if not -50 <= emergency <= 200:
-        raise ConfigError("daemon.emergency_c must be between -50 and 200")
-    if not -50 <= safety <= 200:
-        raise ConfigError("daemon.safety_c must be between -50 and 200")
     if watchdog != 0 and not 1 <= watchdog <= 120:
         raise ConfigError("daemon.watchdog_seconds must be 0 or between 1 and 120")
     if watchdog > 0 and refresh > watchdog / 2:
         raise ConfigError(
             "daemon.refresh_seconds must be at most half of daemon.watchdog_seconds"
+        )
+    if watchdog > 0 and poll + refresh > watchdog - min(1.0, watchdog / 4):
+        raise ConfigError(
+            "daemon.poll_seconds + daemon.refresh_seconds must leave headroom before daemon.watchdog_seconds"
         )
 
     return DaemonConfig(

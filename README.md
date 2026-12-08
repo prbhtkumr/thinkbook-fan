@@ -33,10 +33,12 @@ PWM fans or vendor-specific EC drivers are not supported.
 
 See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the tested hardware and
 limitations. Tested on a Lenovo ThinkBook 15 G2 ITL with an i5-1135G7. The
-default sensor paths target this model: Intel `coretemp`, thermal zones 7 and 8, and `ACAD`.
+service reads Intel `coretemp` and finds the `x86_pkg_temp` and `TCPU` thermal
+zones by type, and reads AC state from `ACAD` with a battery status fallback.
 For another model, override them in `[paths]` and review the curve thresholds
-and safety limits. The automatic sensor reader currently looks for `coretemp`;
-AMD sensors such as `k10temp` are not read automatically. Fan RPM and actual
+and the emergency temperature. The automatic sensor reader currently looks for `coretemp`;
+AMD sensors such as `k10temp` are not read automatically. If no temperature
+can be read, the service logs a warning and leaves the fan to firmware control. Fan RPM and actual
 EC level read-back are not exposed on this model, so the service is write-only.
 
 ## Install
@@ -46,6 +48,11 @@ EC level read-back are not exposed on this model, so the service is write-only.
 ```bash
 sudo ./install.sh
 ```
+
+The installer checks the Python version, refuses to run while `thinkfan`,
+NBFC, or fan2go is active, and reloads `thinkpad_acpi` with `fan_control=1`
+if it is loaded without it. If the module cannot be reloaded, it asks you to
+reboot.
 
 This installs the application under `/opt/thinkbook-fan/app`, adds
 `/usr/local/bin/thinkbook-fan`, installs a default configuration at
@@ -80,7 +87,7 @@ sudo systemctl enable --now thinkbook-fan-curve.service
 Requirements:
 
 - Linux with the `thinkpad_acpi` module
-- Python 3.11 or newer
+- Python 3.11 or newer at `/usr/bin/python3` for the quick install
 
 From a checkout:
 
@@ -105,10 +112,11 @@ sudo /opt/thinkbook-fan/venv/bin/pip install /opt/thinkbook-fan/app
 The wheel also installs the example configuration, systemd unit, and module
 files under `<prefix>/share/thinkbook-fan`.
 
-Then edit the service unit's `ExecStart` to:
+Then edit the service unit's `ExecStart` and `ExecStopPost` to point at your virtualenv binary:
 
 ```ini
 ExecStart=/opt/thinkbook-fan/venv/bin/thinkbook-fan run --config /etc/thinkbook-fan/config.toml
+ExecStopPost=-/usr/bin/timeout 5 /bin/sh -c '/opt/thinkbook-fan/venv/bin/thinkbook-fan cleanup --config /etc/thinkbook-fan/config.toml >/dev/null 2>&1 || { echo "level auto" > /proc/acpi/ibm/fan && echo "watchdog 0" > /proc/acpi/ibm/fan; }'
 ```
 
 Stop any other fan curve service first. Two daemons must not write the same
@@ -164,8 +172,8 @@ points = [[88, 7], [81, 6], [74, 5], [66, 4], [0, 0]]
 ```
 
 The configured minimum level is a floor over every curve and pin. The default
-is 3. Level 0 stops the fan. The service still raises the fan near the safety
-temperature.
+is 3. Level 0 stops the fan. The service still runs the fan at maximum at the
+emergency temperature.
 
 ## CLI
 
@@ -200,7 +208,9 @@ thinkbook-fan run --dry-run --once
 A non-dry one-shot run applies the level once and exits with the fan watchdog
 armed, so the level holds until the watchdog expires. Use
 `thinkbook-fan cleanup` to disable the watchdog and restore `level auto`
-immediately.
+immediately. While the service is running, `cleanup` only lasts until the
+service's next refresh, which sets the watchdog again. Stop the service to
+keep firmware control.
 
 ## Interfaces
 
@@ -238,13 +248,16 @@ The status file contains:
   "pin": null,
   "commanded": 3,
   "watchdog": 60,
+  "poll": 2,
   "updated": 1794498018
 }
 ```
 
 `mode` is `pin`, `emergency`, `ac`, `default`, `power-save`, or `off`. `pin` is the effective
-pinned level when a pin is active. `min` is the applied minimum level.
-`commanded` is the level the daemon requested. Files are written atomically.
+pinned level when a pin is present. `min` is the applied minimum level.
+`commanded` is the level the daemon requested. `thinkbook-fan status` warns
+and exits with status 1 when the file is older than `max(15, 3 * poll_seconds)`
+seconds. Files are written atomically.
 The directory is setgid and group writable when `paths.state_group` is set and
 the service runs as root, so group members can replace the control files.
 Set `paths.state_group = ""` to disable group access. Fan RPM and the actual
@@ -254,7 +267,7 @@ those fields are not present.
 The `thinkpad_acpi` fan watchdog defaults to 60 seconds. If the daemon stops
 writing, the driver returns the fan to firmware automatic control. This was
 verified on the tested model by freezing the daemon and watching the driver
-log. The daemon disables the watchdog and restores `level auto` on clean
+log. The daemon restores `level auto` before disabling the watchdog on clean
 shutdown. The unit runs `thinkbook-fan cleanup` on stop and falls back to
 writing the default fan path if the command fails. Not every model exposes the
 watchdog command; check the service log. See
@@ -269,15 +282,22 @@ the fail-safe test.
 4. Apply the pinned level, or the curve level, with the minimum floor.
 5. Move the fan one level per poll. Hysteresis avoids rapid changes.
 6. If the temperature reaches the emergency limit, use the maximum level.
-7. Feed the EC watchdog with the periodic level refresh.
+7. Set the EC watchdog again and refresh the level periodically.
 8. Write the status file.
 
 ## Safety
 
 Level 0 stops the fan. Use a minimum of 3 unless you specifically want the fan
-to stop at low temperatures. The service raises the fan near the emergency
-temperature regardless of the pin or floor. The default emergency threshold is
-90 C and the pin safety cutoff is 95 C. Review them for your machine.
+to stop at low temperatures. At the emergency temperature, 90 C by default,
+the service runs the fan at the maximum level regardless of the pin or floor.
+Review it for your machine. `daemon.safety_c` is kept for compatibility and has
+no separate effect, because the emergency temperature already overrides a pin.
+
+Anyone in `paths.state_group` (`users` by default) can pin a level or set the
+minimum, including level 0, which stops the fan until the emergency
+temperature is reached. On some distributions, such as openSUSE, every user is
+in `users`. Set `state_group` to a dedicated group, or to `""` for root-only
+control, if that is too broad.
 
 This is unofficial software. Use it at your own risk.
 

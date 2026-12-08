@@ -137,3 +137,32 @@ def test_written_files_use_the_control_mode_and_setgid_dir(tmp_path):
     control.set_min(4)
     assert stat.S_IMODE(control.min_path.stat().st_mode) == 0o664
     assert stat.S_IMODE(control.dir.stat().st_mode) & 0o2000
+
+
+def test_empty_state_group_uses_non_group_writable_modes(tmp_path):
+    config = default_config()
+    paths = replace(config.paths, state_dir=str(tmp_path / "run"), state_group="")
+    control = ControlFiles(replace(config, paths=paths))
+    control.set_min(4)
+    assert stat.S_IMODE(control.dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE(control.min_path.stat().st_mode) == 0o644
+
+
+def test_unknown_state_group_fails_closed_even_unprivileged(tmp_path):
+    # Pre-seed an existing group-writable pin file under a valid state_group.
+    seeded = make_control(tmp_path)
+    seeded.set_pin(5)
+    assert stat.S_IMODE(seeded.pin_path.stat().st_mode) == 0o664
+
+    config = default_config()
+    paths = replace(
+        config.paths,
+        state_dir=str(tmp_path / "run"),
+        state_group="definitely_nonexistent_group_xyz",
+    )
+    control = ControlFiles(replace(config, paths=paths))
+    control.ensure()
+    assert stat.S_IMODE(control.dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE(control.pin_path.stat().st_mode) == 0o644
+    control.set_min(4)
+    assert stat.S_IMODE(control.min_path.stat().st_mode) == 0o644

@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.2.1 - 2026-12-08
+
+- Find the package and TCPU thermal zones by type instead of fixed zone
+  numbers; the old defaults had the two zones swapped, and `install.sh`
+  migrates that exact 0.2.0 pair to automatic discovery while preserving
+  custom overrides
+- Avoid caching missing thermal zones permanently, ignore peripheral device
+  batteries, and scan `Mains` power supplies when `ACAD` is absent
+- Restore `level auto` before disabling the EC watchdog on shutdown,
+  `cleanup`, and the systemd fallback, and restore `level auto` when
+  temperature readings disappear
+- Re-arm the EC watchdog only after a successful fan level write, on its own
+  refresh timer so stepping levels still re-arms it while failed writes allow
+  watchdog expiry
+- Warn once when no temperature can be read instead of logging only at debug
+- Log a failed fan write once, with a `fan_control=1` hint, instead of every
+  poll
+- Enforce `daemon.poll_seconds <= daemon.refresh_seconds`, publish `poll` in
+  the status JSON, and scale `thinkbook-fan status` staleness accordingly
+- `thinkbook-fan status` warns and exits 1 on a stale status file and handles
+  invalid timestamps safely
+- `thinkbook-fan cleanup` warns when the service is still running
+- Revoke group write access on the state directory and control files when
+  `paths.state_group = ""`
+- `install.sh` checks for Python 3.11, refuses to run alongside thinkfan,
+  NBFC, or fan2go, preflights the configured fan path before stopping the
+  service, reloads `thinkpad_acpi` with `fan_control=1`, verifies a fresh
+  daemon status, installs only the package, and no longer passes the caller's
+  `PYTHONPATH` to the root CLI
+- Document that `daemon.safety_c` has no separate effect, who can control
+  the fan through the state group, and the virtualenv `ExecStopPost` path
+- Use an SPDX license expression in `pyproject.toml`
+
 ## 0.2.0 - 2026-11-16
 
 - Install the application root-owned so the service never imports user-writable

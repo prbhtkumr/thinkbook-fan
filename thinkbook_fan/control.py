@@ -39,19 +39,64 @@ class ControlFiles:
         self._curve_lock = threading.Lock()
 
     # ------------------------------------------------------------------ setup
+    def _resolve_group_gid(self) -> int | None:
+        group = self.config.paths.state_group
+        if not group:
+            return None
+        try:
+            return grp.getgrnam(group).gr_gid
+        except KeyError:
+            return None
+
     def ensure(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.dir, 0o2775)
-        except OSError:
-            pass
         group = self.config.paths.state_group
-        if group and os.geteuid() == 0:
+        is_root = os.geteuid() == 0
+        gid = self._resolve_group_gid() if group else None
+        if group and gid is not None:
             try:
-                gid = grp.getgrnam(group).gr_gid
-                os.chown(self.dir, 0, gid)
-            except (KeyError, OSError):
+                os.chmod(self.dir, 0o2775)
+            except OSError:
                 pass
+            if is_root:
+                try:
+                    os.chown(self.dir, 0, gid)
+                except OSError:
+                    pass
+        else:
+            try:
+                os.chmod(self.dir, 0o755)
+            except OSError:
+                pass
+            if is_root:
+                try:
+                    os.chown(self.dir, 0, 0)
+                except OSError:
+                    pass
+            self._revoke_group_access(is_root=is_root)
+
+    def _revoke_group_access(self, *, is_root: bool = False) -> None:
+        for path in (
+            self.pin_path,
+            self.min_path,
+            self.curves_path,
+            self.input_path,
+            self.status_path,
+        ):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                continue
+            try:
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode):
+                    if is_root:
+                        os.fchown(fd, 0, 0)
+                    os.fchmod(fd, 0o644)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
 
     # ------------------------------------------------------------------ files
     def _read_text(self, path: Path, limit: int = MAX_CONTROL_BYTES) -> str:
@@ -85,15 +130,14 @@ class ControlFiles:
         self.ensure()
         fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=self.dir)
         try:
-            os.fchmod(fd, mode)
             group = self.config.paths.state_group
-            if group and os.geteuid() == 0:
-                try:
-                    gid = grp.getgrnam(group).gr_gid
-                except KeyError:
-                    gid = None
-                if gid is not None:
-                    os.fchown(fd, 0, gid)
+            is_root = os.geteuid() == 0
+            gid = self._resolve_group_gid() if group else None
+            allow_group = bool(group) and gid is not None
+            effective_mode = mode if allow_group else (mode & ~0o022)
+            os.fchmod(fd, effective_mode)
+            if is_root:
+                os.fchown(fd, 0, gid if allow_group else 0)
             with os.fdopen(fd, "w") as handle:
                 fd = -1
                 handle.write(text)

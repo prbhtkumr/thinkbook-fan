@@ -25,8 +25,9 @@ ThinkBooks expose this interface.
 
 For another model:
 
-- Override `[paths]` for the fan, power supply, AC online, hwmon, and thermal
-  zones.
+- Override `[paths]` for the fan, power supply, AC online, and hwmon. The
+  package and TCPU thermal zones are found by type (`x86_pkg_temp` and
+  `TCPU`); set `package_zone` or `tcpu_zone` only to force a path.
 - Review the curve thresholds and safety limits.
 - The automatic sensor reader currently looks for the Intel `coretemp`
   driver. AMD sensors such as `k10temp` are not read automatically.
@@ -43,13 +44,13 @@ when the service writes `watchdog 60`, and resets it on each `level` write.
 The service refreshes the level every 30 seconds, so a 60 second watchdog
 leaves roughly 30 seconds of headroom.
 
-A clean stop disables the watchdog and writes `level auto`. The unit runs
+A clean stop restores `level auto` before disabling the watchdog. The unit runs
 `thinkbook-fan cleanup` from `ExecStopPost`, and falls back to the default
 `/proc/acpi/ibm/fan` path if the command fails. The log should show:
 
 ```text
-EC watchdog disabled
 restored fan level auto
+EC watchdog disabled
 ```
 
 A hang fail-safe test freezes the daemon so systemd still sees it as running
@@ -76,7 +77,7 @@ without any daemon write. The status file stopped updating for the whole
 window, which confirms the timer expired while the daemon was not writing.
 
 Do not use `SIGKILL` for this test. systemd treats the kill as a failure and
-runs the unit's `ExecStopPost`, which writes `watchdog 0` and `level auto`
+runs the unit's `ExecStopPost`, which writes `level auto` and `watchdog 0`
 before restarting the service. That proves cleanup and restart, not timer
 expiry.
 
