@@ -355,6 +355,90 @@ def test_resume_gap_capped_by_watchdog_flushes_history_for_emergency(tmp_path, m
     assert status["level"] == 7
 
 
+def test_sensor_loss_writes_fresh_degraded_status(tmp_path):
+    daemon, control, hardware = make_daemon(tmp_path, min_level=0, watchdog=0)
+    daemon.iteration()
+    hardware.select_temp = lambda mode, temps: None
+    assert daemon.iteration() is None
+    status = control.read_status()
+    assert status["sensor_ok"] is False
+    assert status["mode"] == "firmware"
+    assert status["level"] is None
+    assert status["max"] == 7
+
+
+def test_status_reports_write_failure_and_curve_metadata(tmp_path):
+    daemon, control, hardware = make_daemon(tmp_path, min_level=0)
+
+    def fail(level):
+        raise OSError("EPERM")
+
+    hardware.write_level = fail
+    status = daemon.iteration()
+    assert status["write_ok"] is False
+    assert status["sensor_ok"] is True
+    assert status["max"] == 7
+    assert status["curves"]["ac"] == "auto"
+    assert "aggressive" in status["available_curves"]
+
+
+def test_reload_config_updates_valid_and_rejects_invalid(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("[levels]\nmin = 0\nmax = 6\ndefault_min = 2\n")
+    from thinkbook_fan.config import load_config
+
+    config = load_config(cfg_path)
+    config = replace(config, paths=replace(config.paths, state_dir=str(tmp_path / "run")))
+    control = ControlFiles(config)
+    hardware = FakeHardware(temp=50.0)
+    daemon = FanDaemon(config, control, hardware)
+    assert daemon.config.levels.maximum == 6
+
+    cfg_path.write_text("[levels]\nmin = 0\nmax = 5\ndefault_min = 2\n")
+    assert daemon.reload_config() is True
+    assert daemon.config.levels.maximum == 5
+
+    # Invalid TOML and invalid UTF-8 must be rejected without dropping active config.
+    cfg_path.write_text("[levels]\nmin = 6\nmax = 3\n")
+    assert daemon.reload_config() is False
+    assert daemon.config.levels.maximum == 5
+
+    cfg_path.write_bytes(b"\xff\xfe")
+    assert daemon.reload_config() is False
+    assert daemon.config.levels.maximum == 5
+
+    # Changing paths.fan requires a restart and must be rejected on live reload.
+    cfg_path.write_text('[paths]\nfan = "/tmp/other-fan"\n')
+    assert daemon.reload_config() is False
+    assert daemon.config.paths.fan == config.paths.fan
+
+    # Lowering levels.max below current immediately clamps on the next iteration.
+    cfg_path.write_text("[levels]\nmin = 0\nmax = 4\ndefault_min = 0\n")
+    hardware.temp = 88.0
+    daemon.current = 7
+    assert daemon.reload_config() is True
+    status = daemon.iteration()
+    assert status["max"] == 4
+    assert status["level"] == 4
+    assert status["commanded"] == 4
+
+
+def test_sensor_loss_restore_failure_reports_write_ok_false(tmp_path):
+    daemon, control, hardware = make_daemon(tmp_path, min_level=0, watchdog=0)
+    daemon.iteration()
+
+    def fail_auto():
+        raise OSError("EIO")
+
+    hardware.restore_auto = fail_auto
+    hardware.select_temp = lambda mode, temps: None
+    assert daemon.iteration() is None
+    status = control.read_status()
+    assert status["mode"] == "error"
+    assert status["sensor_ok"] is False
+    assert status["write_ok"] is False
+
+
 def test_shutdown_status_reflects_failed_restore_and_includes_poll(tmp_path):
     daemon, control, hardware = make_daemon(tmp_path)
     hardware.watchdog = 60

@@ -52,6 +52,8 @@ def compute_target(
         return want
     if current is None:
         return want
+    if current > max_level:
+        return max_level
     if want > current:
         return min(want, current + 1)
     if want < current:

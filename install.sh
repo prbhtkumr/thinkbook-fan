@@ -33,16 +33,18 @@ done
 
 fan_path="/proc/acpi/ibm/fan"
 if [ -f "$config_dir/config.toml" ]; then
-    fan_path="$(/usr/bin/python3 -c '
-import sys, tomllib
-with open(sys.argv[1], "rb") as handle:
-    data = tomllib.load(handle)
-paths = data.get("paths")
-if isinstance(paths, dict) and isinstance(paths.get("fan"), str) and paths["fan"]:
-    print(paths["fan"])
-else:
-    print("/proc/acpi/ibm/fan")
-' "$config_dir/config.toml" 2>/dev/null || echo "/proc/acpi/ibm/fan")"
+    if ! fan_path="$(PYTHONPATH="$here" /usr/bin/python3 -P -c '
+import sys
+from thinkbook_fan.config import ConfigError, load_config
+try:
+    cfg = load_config(sys.argv[1])
+except ConfigError as exc:
+    print(f"error: invalid configuration: {exc}", file=sys.stderr)
+    sys.exit(1)
+print(cfg.paths.fan)
+' "$config_dir/config.toml")"; then
+        exit 1
+    fi
 fi
 case "$fan_path" in
     /*) ;;

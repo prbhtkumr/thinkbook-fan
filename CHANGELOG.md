@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0 - 2026-12-25
+
+- Publish backward-compatible control health and metadata fields (`write_ok`,
+  `watchdog_ok`, `sensor_ok`, `max`, `curves`, `available_curves`) in the
+  status JSON, and write fresh degraded status on sensor loss
+- Add live configuration reload on `SIGHUP` (`systemctl reload thinkbook-fan`),
+  rejecting invalid UTF-8, malformed TOML, numeric overflows, and `paths.fan`
+  changes while keeping the active configuration, and clamping immediately when
+  `levels.max` is lowered
+- Add read-only `thinkbook-fan doctor [--json]` to verify hardware, sensors,
+  power supplies, state directory permissions, and service health without
+  modifying runtime state
+- Validate `/etc/thinkbook-fan/config.toml` with `load_config()` in
+  `install.sh` before stopping an active service
+- Add cross-process `fcntl.flock` locking (`.curves.lock`) around curve updates
+  in `ControlFiles.set_curve()`
+
 ## 0.2.1 - 2026-12-08
 
 - Find the package and TCPU thermal zones by type instead of fixed zone

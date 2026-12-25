@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any
 
-from .config import Config
+from .config import Config, ConfigError, load_config
 from .control import ControlFiles
 from .curves import compute_target, desired_level, median_window
 from .hardware import Hardware
@@ -40,6 +40,7 @@ class FanDaemon:
         self.once = once
         self.logger = logger or LOGGER
         self.stopping = threading.Event()
+        self.reload_requested = threading.Event()
 
         self.current: int | None = None
         self.manual_active = False
@@ -77,7 +78,51 @@ class FanDaemon:
                 self._shutdown()
         return 0
 
+    def reload_config(self) -> bool:
+        """Reload configuration from disk on SIGHUP without dropping fan control."""
+        if not self.config.source:
+            self.logger.info("ignoring reload: running with built-in defaults")
+            return False
+        try:
+            new_config = load_config(self.config.source)
+        except (ConfigError, OSError) as exc:
+            self.logger.error("configuration reload rejected: %s", exc)
+            return False
+        if new_config.paths.fan != self.config.paths.fan:
+            self.logger.error(
+                "configuration reload rejected: changing paths.fan requires a service restart"
+            )
+            return False
+        old_watchdog = self.config.daemon.watchdog_seconds
+        self.config = new_config
+        if type(self.control) is ControlFiles:
+            self.control = ControlFiles(new_config)
+        else:
+            self.control.config = new_config
+        if type(self.hardware) is Hardware:
+            self.hardware = Hardware(new_config)
+        else:
+            self.hardware.config = new_config
+        try:
+            self.control.ensure()
+        except OSError as exc:
+            self.logger.warning("cannot update state directory on reload: %s", exc)
+        if new_config.daemon.watchdog_seconds != old_watchdog:
+            self.last_watchdog = None
+            if not self.dry_run and new_config.daemon.watchdog_seconds == 0:
+                try:
+                    self.hardware.set_watchdog(0)
+                    self.watchdog_failing = False
+                except OSError as exc:
+                    self.logger.warning("cannot disable EC watchdog on reload: %s", exc)
+        self.logger.info("reloaded configuration from %s", new_config.source)
+        return True
+
     def iteration(self) -> dict[str, Any] | None:
+        if self.reload_requested.is_set():
+            self.reload_requested.clear()
+            self.reload_config()
+
         control = self.control
         daemon_config = self.config.daemon
 
@@ -123,6 +168,34 @@ class FanDaemon:
                             self.restore_failing = True
                         else:
                             self.logger.debug("failed to restore fan auto: %s", exc)
+            sensor_status = {
+                "level": None if not self.manual_active else self.current,
+                "mode": "firmware" if not self.manual_active else "error",
+                "curve": None,
+                "state": None,
+                "min": control.read_min(),
+                "max": self.config.levels.maximum,
+                "curves": control.read_curves(),
+                "available_curves": sorted(self.config.curves.keys()),
+                "input": input_mode,
+                "temp": None,
+                "control": None,
+                "ac": bool(self.hardware.on_ac()),
+                "pin": control.read_pin(),
+                "commanded": None,
+                "watchdog": daemon_config.watchdog_seconds,
+                "poll": daemon_config.poll_seconds,
+                "write_ok": not self.write_failing and not self.restore_failing,
+                "watchdog_ok": daemon_config.watchdog_seconds <= 0 or not self.watchdog_failing,
+                "sensor_ok": False,
+                "updated": int(time.time()),
+            }
+            if self.dry_run:
+                sensor_status["dry_run"] = True
+            try:
+                control.write_status(sensor_status)
+            except OSError as exc:
+                self.logger.error("cannot write status: %s", exc)
             return None
         if self.no_temp_warned:
             self.logger.info("temperature reading restored")
@@ -211,6 +284,9 @@ class FanDaemon:
             "curve": curve_name,
             "state": state_name,
             "min": min_level,
+            "max": max_level,
+            "curves": dict(selected_curves),
+            "available_curves": sorted(self.config.curves.keys()),
             "input": input_mode,
             "temp": round(temp),
             "control": round(control_temp),
@@ -219,6 +295,9 @@ class FanDaemon:
             "commanded": target,
             "watchdog": daemon_config.watchdog_seconds,
             "poll": daemon_config.poll_seconds,
+            "write_ok": not self.write_failing,
+            "watchdog_ok": daemon_config.watchdog_seconds <= 0 or not self.watchdog_failing,
+            "sensor_ok": True,
             "updated": int(time.time()),
         }
         if self.dry_run:
@@ -321,8 +400,13 @@ class FanDaemon:
         def stop(_signum: int, _frame: Any) -> None:
             self.stopping.set()
 
+        def reload_handler(_signum: int, _frame: Any) -> None:
+            self.reload_requested.set()
+
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
+        if hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, reload_handler)
 
     def _shutdown(self) -> None:
         watchdog_seconds = self.config.daemon.watchdog_seconds
@@ -355,9 +439,13 @@ class FanDaemon:
             "ac": bool(self.hardware.on_ac()),
             "pin": None,
             "min": self.control.read_min(),
+            "max": self.config.levels.maximum,
             "commanded": None,
             "watchdog": 0 if watchdog_disabled else watchdog_seconds,
             "poll": self.config.daemon.poll_seconds,
+            "write_ok": restored,
+            "watchdog_ok": watchdog_disabled,
+            "sensor_ok": self.last_temp is not None,
             "updated": int(time.time()),
         }
         try:

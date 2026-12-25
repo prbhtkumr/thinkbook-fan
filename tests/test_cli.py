@@ -154,6 +154,73 @@ def test_status_honors_published_poll_when_cli_uses_default_config(tmp_path, mon
     assert cli.main(["status"]) == 0
 
 
+def test_doctor_reports_ok_and_problems_without_writing_state(tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+
+    from thinkbook_fan import cli
+    from thinkbook_fan.config import default_config
+
+    fan = tmp_path / "fan"
+    fan.write_text("level 3\n")
+    thermal = tmp_path / "thermal"
+    zone = thermal / "thermal_zone0"
+    zone.mkdir(parents=True)
+    (zone / "type").write_text("x86_pkg_temp\n")
+    (zone / "temp").write_text("50000\n")
+
+    state_dir = tmp_path / "run"
+    config = default_config()
+    config = replace(
+        config,
+        paths=replace(
+            config.paths,
+            fan=str(fan),
+            state_dir=str(state_dir),
+            thermal_root=str(thermal),
+            hwmon_root=str(tmp_path / "no_hwmon"),
+            power_supply=str(tmp_path / "no_ps"),
+            ac_online=str(tmp_path / "no_ac"),
+        ),
+    )
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    assert cli.main(["doctor", "--json"]) == 0
+    assert not state_dir.exists()
+    out = __import__("json").loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["sensors"]["selected"] == 50.0
+
+    # Missing fan fails doctor with exit 1.
+    fan.unlink()
+    assert cli.main(["doctor"]) == 1
+    assert "fan interface not present" in capsys.readouterr().out
+
+
+def test_status_displays_degraded_health(tmp_path, monkeypatch, capsys):
+    import time
+    from dataclasses import replace
+
+    from thinkbook_fan import cli
+    from thinkbook_fan.config import default_config
+    from thinkbook_fan.control import ControlFiles
+
+    config = default_config()
+    config = replace(config, paths=replace(config.paths, state_dir=str(tmp_path / "run")))
+    control = ControlFiles(config)
+    control.write_status(
+        {
+            "level": None,
+            "mode": "ac",
+            "write_ok": False,
+            "sensor_ok": True,
+            "watchdog_ok": True,
+            "updated": int(time.time()),
+        }
+    )
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    assert cli.main(["status"]) == 0
+    assert "health:  fan write failed" in capsys.readouterr().out
+
+
 def test_cleanup_command_reports_failure(monkeypatch):
     from thinkbook_fan import cli
     from thinkbook_fan.config import default_config

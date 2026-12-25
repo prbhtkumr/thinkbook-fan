@@ -166,3 +166,19 @@ def test_unknown_state_group_fails_closed_even_unprivileged(tmp_path):
     assert stat.S_IMODE(control.pin_path.stat().st_mode) == 0o644
     control.set_min(4)
     assert stat.S_IMODE(control.min_path.stat().st_mode) == 0o644
+
+
+def test_curves_lock_uses_0664_and_aborts_write_on_lock_error(tmp_path, monkeypatch):
+    import fcntl
+
+    control = make_control(tmp_path)
+    control.set_curve("ac", "aggressive")
+    assert stat.S_IMODE(control.curves_lock_path.stat().st_mode) == 0o664
+
+    def fail_lock(fd, op):
+        raise OSError("lock denied")
+
+    monkeypatch.setattr(fcntl, "flock", fail_lock)
+    with pytest.raises(OSError, match="cannot lock"):
+        control.set_curve("ac", "power-save")
+    assert control.read_curves()["ac"] == "aggressive"

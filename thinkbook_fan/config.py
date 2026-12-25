@@ -154,7 +154,7 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
     try:
         with selected.open("rb") as handle:
             data = tomllib.load(handle)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise ConfigError(f"{selected}: {exc}") from exc
     except OSError as exc:
         raise ConfigError(f"cannot read {selected}: {exc}") from exc
@@ -211,7 +211,10 @@ def _string(value: Any, name: str, allow_empty: bool = False) -> str:
 def _number(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{name} must be a number")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ConfigError(f"{name} must be finite") from exc
     if not math.isfinite(number):
         raise ConfigError(f"{name} must be finite")
     return number

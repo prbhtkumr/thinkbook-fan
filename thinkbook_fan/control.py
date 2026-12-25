@@ -12,14 +12,16 @@ Plasma widget:
 
 from __future__ import annotations
 
+import fcntl
 import grp
 import json
 import os
 import stat
 import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .config import INPUT_MODES, POWER_STATES, Config
 
@@ -36,6 +38,7 @@ class ControlFiles:
         self.curves_path = self.dir / "curves"
         self.input_path = self.dir / "input"
         self.status_path = self.dir / "state"
+        self.curves_lock_path = self.dir / ".curves.lock"
         self._curve_lock = threading.Lock()
 
     # ------------------------------------------------------------------ setup
@@ -82,6 +85,7 @@ class ControlFiles:
             self.curves_path,
             self.input_path,
             self.status_path,
+            self.curves_lock_path,
         ):
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -212,12 +216,46 @@ class ControlFiles:
                 curves[key] = value
         return curves
 
+    @contextmanager
+    def _file_lock(self, lock_path: Path) -> Iterator[None]:
+        self.ensure()
+        group = self.config.paths.state_group
+        is_root = os.geteuid() == 0
+        gid = self._resolve_group_gid() if group else None
+        allow_group = bool(group) and gid is not None
+        lock_mode = 0o664 if allow_group else 0o644
+        fd = -1
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, lock_mode)
+            try:
+                os.fchmod(fd, lock_mode)
+            except OSError:
+                pass
+            if is_root:
+                try:
+                    os.fchown(fd, 0, gid if allow_group else 0)
+                except OSError:
+                    pass
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            if fd >= 0:
+                os.close(fd)
+            raise OSError(f"cannot lock {lock_path}: {exc}") from exc
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
     def set_curve(self, state: str, curve: str) -> str:
         if state not in POWER_STATES:
             raise ValueError(f"state must be one of: {', '.join(POWER_STATES)}")
         if curve not in self.config.curves:
             raise ValueError(f"unknown curve: {curve}")
-        with self._curve_lock:
+        with self._curve_lock, self._file_lock(self.curves_lock_path):
             curves = self.read_curves()
             curves[state] = curve
             text = "".join(f"{name}={curves[name]}\n" for name in POWER_STATES)

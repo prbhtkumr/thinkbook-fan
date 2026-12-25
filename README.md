@@ -190,7 +190,15 @@ thinkbook-fan curve ac aggressive
 thinkbook-fan curve default power-save
 thinkbook-fan input package
 thinkbook-fan config
+thinkbook-fan doctor
+thinkbook-fan doctor --json
 thinkbook-fan cleanup
+```
+
+Reload configuration without stopping fan control:
+
+```bash
+sudo systemctl reload thinkbook-fan.service
 ```
 
 Run the service:
@@ -241,6 +249,13 @@ The status file contains:
   "curve": "auto",
   "state": "ac",
   "min": 3,
+  "max": 7,
+  "curves": {
+    "ac": "auto",
+    "default": "auto",
+    "power-save": "power-save"
+  },
+  "available_curves": ["aggressive", "auto", "power-save"],
   "input": "max-all",
   "temp": 45,
   "control": 45,
@@ -249,12 +264,16 @@ The status file contains:
   "commanded": 3,
   "watchdog": 60,
   "poll": 2,
+  "write_ok": true,
+  "watchdog_ok": true,
+  "sensor_ok": true,
   "updated": 1794498018
 }
 ```
 
-`mode` is `pin`, `emergency`, `ac`, `default`, `power-save`, or `off`. `pin` is the effective
-pinned level when a pin is present. `min` is the applied minimum level.
+`mode` is `pin`, `emergency`, `ac`, `default`, `power-save`, `firmware`, `error`, or `off`. `pin` is the effective
+pinned level when a pin is present. `min` and `max` are the applied minimum and configured maximum levels.
+`write_ok`, `watchdog_ok`, and `sensor_ok` report control health separately from status freshness.
 `commanded` is the level the daemon requested. `thinkbook-fan status` warns
 and exits with status 1 when the file is older than `max(15, 3 * poll_seconds)`
 seconds. Files are written atomically.

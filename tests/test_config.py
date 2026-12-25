@@ -78,6 +78,7 @@ def test_empty_path_is_still_rejected():
     [
         "[daemon]\npoll_seconds = nan\n",
         "[daemon]\npoll_seconds = inf\n",
+        f"[daemon]\npoll_seconds = {'9' * 310}\n",
         "[daemon]\npoll_seconds = 99999\n",
         "[daemon]\npoll_seconds = 40\nrefresh_seconds = 30\n",
         "[daemon]\npoll_seconds = 29.9\nrefresh_seconds = 30\nwatchdog_seconds = 60\n",
