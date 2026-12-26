@@ -50,6 +50,13 @@ def status_is_fresh(status: dict | None, max_age: float = STALE_SECONDS) -> bool
     return abs(time.time() - updated) <= max_age
 
 
+def _service_status(control: ControlFiles) -> dict | None:
+    status = control.read_status()
+    if status and status.get("dry_run"):
+        return None
+    return status
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="thinkbook-fan",
@@ -163,7 +170,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except OSError as exc:
                     print(f"error: cannot disable fan watchdog: {exc}", file=sys.stderr)
                     failed = True
-            status = control.read_status()
+            status = _service_status(control)
             if status_is_fresh(status, stale_seconds(config, status)) and status.get("mode") != "off":
                 print(
                     "warning: the service is running and resumes fan control and the "
@@ -308,7 +315,7 @@ def run_doctor(config: Config, control: ControlFiles) -> dict:
         else False
     )
 
-    status = control.read_status()
+    status = _service_status(control)
     status_fresh = status_is_fresh(status, stale_seconds(config, status)) if status else False
     service_running = bool(status_fresh and status and status.get("mode") != "off")
 

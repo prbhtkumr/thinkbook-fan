@@ -70,6 +70,15 @@ def test_zero_floor_allows_level_zero(tmp_path):
     assert status["level"] == 0
 
 
+def test_raised_floor_applies_on_the_next_poll(tmp_path):
+    daemon, control, hardware = make_daemon(tmp_path, min_level=0)
+    daemon.iteration()
+    control.set_min(5)
+    status = daemon.iteration()
+    assert hardware.levels == [0, 5]
+    assert status["commanded"] == status["level"] == status["min"] == 5
+
+
 def test_pin_takes_priority(tmp_path):
     daemon, _, hardware = make_daemon(tmp_path, min_level=0, pin=5)
     status = daemon.iteration()
@@ -383,23 +392,25 @@ def test_status_reports_write_failure_and_curve_metadata(tmp_path):
 
 
 def test_reload_config_updates_valid_and_rejects_invalid(tmp_path):
-    cfg_path = tmp_path / "config.toml"
-    cfg_path.write_text("[levels]\nmin = 0\nmax = 6\ndefault_min = 2\n")
     from thinkbook_fan.config import load_config
 
+    cfg_path = tmp_path / "config.toml"
+    state_dir = tmp_path / "run"
+    paths = f'[paths]\nstate_dir = "{state_dir}"\n'
+    cfg_path.write_text(paths + "[levels]\nmin = 0\nmax = 6\ndefault_min = 2\n")
     config = load_config(cfg_path)
-    config = replace(config, paths=replace(config.paths, state_dir=str(tmp_path / "run")))
     control = ControlFiles(config)
     hardware = FakeHardware(temp=50.0)
     daemon = FanDaemon(config, control, hardware)
     assert daemon.config.levels.maximum == 6
 
-    cfg_path.write_text("[levels]\nmin = 0\nmax = 5\ndefault_min = 2\n")
+    cfg_path.write_text(paths + "[levels]\nmin = 0\nmax = 5\ndefault_min = 2\n")
     assert daemon.reload_config() is True
+    assert daemon.control.dir == state_dir
     assert daemon.config.levels.maximum == 5
 
     # Invalid TOML and invalid UTF-8 must be rejected without dropping active config.
-    cfg_path.write_text("[levels]\nmin = 6\nmax = 3\n")
+    cfg_path.write_text(paths + "[levels]\nmin = 6\nmax = 3\n")
     assert daemon.reload_config() is False
     assert daemon.config.levels.maximum == 5
 
@@ -408,19 +419,27 @@ def test_reload_config_updates_valid_and_rejects_invalid(tmp_path):
     assert daemon.config.levels.maximum == 5
 
     # Changing paths.fan requires a restart and must be rejected on live reload.
-    cfg_path.write_text('[paths]\nfan = "/tmp/other-fan"\n')
+    cfg_path.write_text(paths + 'fan = "/tmp/other-fan"\n')
     assert daemon.reload_config() is False
     assert daemon.config.paths.fan == config.paths.fan
 
     # Lowering levels.max below current immediately clamps on the next iteration.
-    cfg_path.write_text("[levels]\nmin = 0\nmax = 4\ndefault_min = 0\n")
+    cfg_path.write_text(paths + "[levels]\nmin = 0\nmax = 4\ndefault_min = 0\n")
     hardware.temp = 88.0
     daemon.current = 7
     assert daemon.reload_config() is True
+    assert daemon.control.dir == state_dir
     status = daemon.iteration()
+    assert control.read_status() == status
     assert status["max"] == 4
     assert status["level"] == 4
     assert status["commanded"] == 4
+
+    cfg_path.write_text(paths + "[levels]\nmin = 6\nmax = 7\ndefault_min = 6\n")
+    daemon.reload_requested.set()
+    status = daemon.iteration()
+    assert status["min"] == status["level"] == 6
+    assert control.read_status() == status
 
 
 def test_sensor_loss_restore_failure_reports_write_ok_false(tmp_path):

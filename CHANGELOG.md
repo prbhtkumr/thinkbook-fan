@@ -2,6 +2,9 @@
 
 ## 0.3.0 - 2026-12-25
 
+- Apply raised minimum levels on the next poll, including after a reload
+- Require fresh, healthy fan control for installer success and ignore simulated
+  status when checking service activity in `doctor` and `cleanup`
 - Publish backward-compatible control health and metadata fields (`write_ok`,
   `watchdog_ok`, `sensor_ok`, `max`, `curves`, `available_curves`) in the
   status JSON, and write fresh degraded status on sensor loss

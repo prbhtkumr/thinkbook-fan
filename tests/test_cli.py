@@ -90,6 +90,10 @@ def test_cleanup_warns_when_service_status_is_fresh(tmp_path, monkeypatch, capsy
     assert cli.main(["cleanup"]) == 0
     assert "service is running" in capsys.readouterr().err
 
+    control.write_status({"mode": "ac", "updated": int(time.time()), "dry_run": True})
+    assert cli.main(["cleanup"]) == 0
+    assert "service is running" not in capsys.readouterr().err
+
 
 def test_status_warns_and_exits_one_when_stale(tmp_path, monkeypatch, capsys):
     import time
@@ -155,6 +159,7 @@ def test_status_honors_published_poll_when_cli_uses_default_config(tmp_path, mon
 
 
 def test_doctor_reports_ok_and_problems_without_writing_state(tmp_path, monkeypatch, capsys):
+    import json
     from dataclasses import replace
 
     from thinkbook_fan import cli
@@ -185,9 +190,23 @@ def test_doctor_reports_ok_and_problems_without_writing_state(tmp_path, monkeypa
     monkeypatch.setattr(cli, "load_config", lambda path: config)
     assert cli.main(["doctor", "--json"]) == 0
     assert not state_dir.exists()
-    out = __import__("json").loads(capsys.readouterr().out)
+    out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True
     assert out["sensors"]["selected"] == 50.0
+
+    # A successful simulation writes fresh state but never takes control.
+    assert cli.main(["run", "--dry-run", "--once"]) == 0
+    before = (state_dir / "state").read_bytes()
+    assert cli.main(["doctor", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["service"] == {"running": False, "mode": None, "health": None}
+    assert (state_dir / "state").read_bytes() == before
+    assert cli.main(["status", "--json"]) == 0
+    snapshot = json.loads(capsys.readouterr().out)
+    assert snapshot.pop("dry_run") is True
+    (state_dir / "state").write_text(json.dumps(snapshot))
+    assert cli.main(["doctor", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["service"]["running"] is True
 
     # Missing fan fails doctor with exit 1.
     fan.unlink()

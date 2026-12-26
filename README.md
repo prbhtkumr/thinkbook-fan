@@ -52,7 +52,10 @@ sudo ./install.sh
 The installer checks the Python version, refuses to run while `thinkfan`,
 NBFC, or fan2go is active, and reloads `thinkpad_acpi` with `fan_control=1`
 if it is loaded without it. If the module cannot be reloaded, it asks you to
-reboot.
+reboot. The installer reports success only after the active service publishes
+a fresh level with healthy sensor, fan write and watchdog status. A disabled
+watchdog is allowed. If a configured watchdog fails, installation exits
+with an error and leaves the service running for diagnosis.
 
 This installs the application under `/opt/thinkbook-fan/app`, adds
 `/usr/local/bin/thinkbook-fan`, installs a default configuration at
@@ -171,7 +174,8 @@ Curve points are written highest threshold first:
 points = [[88, 7], [81, 6], [74, 5], [66, 4], [0, 0]]
 ```
 
-The configured minimum level is a floor over every curve and pin. The default
+The configured minimum level is a floor over every curve and pin. Raising it
+takes effect on the next poll, including after a reload. The default
 is 3. Level 0 stops the fan. The service still runs the fan at maximum at the
 emergency temperature.
 
@@ -212,6 +216,11 @@ Test without touching the fan:
 ```bash
 thinkbook-fan run --dry-run --once
 ```
+
+Dry runs write simulated status to the configured state directory. Use
+`thinkbook-fan doctor` for a read-only check while the service is running.
+`doctor` estimates service activity from fresh status and ignores simulated
+readings, as does the running-service warning in `cleanup`.
 
 A non-dry one-shot run applies the level once and exits with the fan watchdog
 armed, so the level holds until the watchdog expires. Use
@@ -299,7 +308,8 @@ the fail-safe test.
 2. Keep a short median window to reject spikes.
 3. Pick the curve for AC, battery, or low power.
 4. Apply the pinned level, or the curve level, with the minimum floor.
-5. Move the fan one level per poll. Hysteresis avoids rapid changes.
+5. Step one level per poll within the current limits. Hysteresis avoids rapid
+   changes. Pins apply immediately.
 6. If the temperature reaches the emergency limit, use the maximum level.
 7. Set the EC watchdog again and refresh the level periodically.
 8. Write the status file.

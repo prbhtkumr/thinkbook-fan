@@ -180,7 +180,9 @@ if not isinstance(data, dict):
 updated = data.get("updated")
 level = data.get("level")
 ok = (
-    data.get("mode") not in (None, "off", "error")
+    data.get("mode") in ("ac", "default", "power-save", "pin", "emergency")
+    and not data.get("dry_run")
+    and all(data.get(key) is True for key in ("write_ok", "watchdog_ok", "sensor_ok"))
     and isinstance(level, int)
     and not isinstance(level, bool)
     and 0 <= level <= 7
@@ -204,7 +206,7 @@ elif systemctl is-active --quiet thinkbook-fan.service && [ "$status_ok" -eq 1 ]
     echo "Config:  $config_dir/config.toml"
     echo "Logs:    journalctl -u thinkbook-fan.service -f"
 else
-    echo "The service is not active or has not reported a fresh status. Check the journal:" >&2
+    echo "The service is inactive or has not reported fresh, healthy fan control. Check the journal:" >&2
     echo "  journalctl -u thinkbook-fan.service -n 50 --no-pager" >&2
     exit 1
 fi

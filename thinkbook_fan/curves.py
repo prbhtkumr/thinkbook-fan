@@ -42,8 +42,8 @@ def compute_target(
 ) -> int:
     """Return the next fan level.
 
-    The fan moves one level at a time, except for an emergency, which jumps
-    straight to the maximum. Hysteresis keeps a level until the temperature
+    The fan steps within the active limits, jumping straight to the maximum
+    in an emergency. Hysteresis keeps a level until the temperature
     has fallen far enough below the threshold for the next level.
     """
     if emergency:
@@ -54,6 +54,8 @@ def compute_target(
         return want
     if current > max_level:
         return max_level
+    if current < min_level:
+        return min_level
     if want > current:
         return min(want, current + 1)
     if want < current:
